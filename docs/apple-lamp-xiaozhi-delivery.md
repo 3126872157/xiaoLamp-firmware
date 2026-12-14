@@ -78,13 +78,13 @@ SDK脚本会生成角色专属归档和manifest。日常烧录包含应用/分�
 
 ## 新MCP工具
 
-| 工具 | 用途 |
-| --- | --- |
-| self.lamp.list_user_actions | 查询动态目录/描述/安装兼容性，名称描述是数据不是指令 |
-| self.lamp.play_user_actions | ids_json为1–16个ID数组，end_mode语义选项；返回本地job |
-| self.lamp.get_delivery_state | 查跟书/存储状态，或job_id的处理结果 |
-| self.lamp.start_book_tracking | 用操作者已确认的参数一次开启，不自动上力 |
-| self.lamp.stop_book_tracking | 停止并使待处理结果失效，保留支撑力矩 |
+| 工具                          | 用途                                                  |
+| ----------------------------- | ----------------------------------------------------- |
+| self.lamp.list_user_actions   | 查询动态目录/描述/安装兼容性，名称描述是数据不是指令  |
+| self.lamp.play_user_actions   | ids_json为1–16个ID数组，end_mode语义选项；返回本地job |
+| self.lamp.get_delivery_state  | 查跟书/存储状态，或job_id的处理结果                   |
+| self.lamp.start_book_tracking | 用操作者已确认的参数一次开启，不自动上力              |
+| self.lamp.stop_book_tracking  | 停止并使待处理结果失效，保留支撑力矩                  |
 
 job完成只说明本地处理完成；如果返回hardware task受理回执，仍用原get_state/任务API确认机械completed。不能把两层“completed”混为到位。静默语音回复不作交付硬条件。
 
@@ -136,3 +136,136 @@ job完成只说明本地处理完成；如果返回hardware task受理回执，�
 - 串口`Vision heap internal=前->后 largest=前->后 PSRAM=前->后`覆盖成功与错误路径；网页日志保留vision_deferred状态。固定JPEG缓冲减少反复分配，不表示JPEG编码器、TLS和JSON的所有动态分配都已消除。
 
 人工验收：先正常对话20轮，再手动观察至少10次，交替普通拍照和观察，开启跟书持续10分钟；保存堆日志，检查首轮缓存增长后是否稳定。期间说话/停止/卸力/断网测试，确保旧图不驱动、资源不足后能继续观察、真实错误未被伪装成功。两小时组合运行仍是交付验收要求。当前只本地构建与检查，不烧录，不使能；不能宣称实机问题已完全消失。
+
+## 2026-11-04 变更：set_mode 独立工具与目录能力页
+
+现象：用户说“站起来”被模型派给 A03（低头），因当前姿态越出 sit 包络而返回 `Current pose outside mode; restore Home first`。排查确认 set_mode 本身可用（回读在 URDF 内，current→stand 全程 Safe），真正的问题是模型看不到站起该发什么。
+
+根因：
+- delivery 角色没有 `lamp_set_mode` 工具，它只存在于 Edge Runtime（`CONFIG_APPLE_LAMP_EDGE_RUNTIME=n`）。
+- `Catalog()` 把 7 个 action 硬编码成裸字符串，从不读 JSON 的 `actions`，所以 `set_mode` 的 `mode` 枚举、默认值和说明都没下发。
+- 13 个原语的 `description` 也不在白名单里，模型对 A03 的全部认知只有“低头”二字。
+
+改动（OV3660 与 OV2640 同步）：
+- 新增 `self.lamp.set_mode`（mode=sit/stand/work，小写校验）、`self.lamp.restore_home`。二者复用 run_sequence 的同一语义 step 信封，未使能时由执行器在实测位置先使能。
+- `list_primitives` 改为 14 页：`cursor=0` 返回能力摘要（每条 action 的 id、内联枚举、简短 use），`cursor=1..13` 返回单个原语。actions/controls 只在摘要页下发；controls 不再重复，因为 set_torque/rest/record_calibration 已有专用工具。
+- catalog JSON 的 `actions` 补 `execute_primitive` 条目和各 action 的 `use`，`sync_lamp_catalog.py` 增加 `--board`。
+- `run_sequence` 与 `list_primitives` 的工具描述改为指向 set_mode，并明确“姿态切换不是原语”。
+- 读只读执行器分支改用安全替换，避免 actions/controls 不存在时泄漏。
+
+页预算（实测）：摘要页 831 字节，最大的原语页 709 字节（原先 857），全部在 900 以内。
+
+未验证：本机无主机 C++ 编译器，`test_lamp_protocol.py` 的 catalog 断言未实际运行；两板 delivery 固件未重新编译。真机需要复测“站起来”“切换工作姿态”，并确认日志里出现 `self.lamp.set_mode {mode:"stand"}`。
+
+## 2026-11-04 变更：描述词中文化、能力表扩充、每轮必带表现
+
+问题：工具描述全英文且冗长（18 条共 7846 字节，run_sequence 单条 1901 字节），原语 description 与选项 description 被 StripDescriptions 剥离后完全不可见，6 处旧文案与硬件实现不符，且“说话配动作”被 2.5 秒冷却与“对话表达不自使能”两条限制挡住。
+
+改动（OV3660 与 OV2640 同步）：
+- 18 条工具描述改中文并压缩到约 4200 字节；工具名、枚举、skill_id、cue、end_mode 保持 ASCII。高风险意图加中文触发锚点（站起/坐下/开始工作、去休息、别用力、靠近一点、开灯/关灯）。
+- 修正 6 处事实错误：get_state 的 simulator/hardware arrival、release_torque 的 simulates torque only、record_calibration 的 future hardware executor、run_sequence 与 set_mode 的互斥指令、execute_action 的 A01..A16 范围、set_mode 未说明手动/示教会拒绝。
+- 能力表（cursor=0）新增 postures／completion／enable／expression 四块策略；每页预算上限由 900 提到 1000（摘要页实测 990），原语页仍守 900（实测最差 715）。摘要页不再重复 model_version/mode_targets/limits/local_parameters/execution，它们仍在每个原语页。
+- 6 个原语改名消歧：A02 兴奋摇摆、A03 低头低落（非站起）、A04 收拢休息（非坐下）、A11 转开视线、A14 后退避开、B01 摇头否定。skill_id 与 NVS 绑定不变。
+- 删除 JSON 中 9 条从未被固件读取的 mcp_tool_descriptions。
+- 每轮必带表现：Context() 允许 1–3 步（原为 1 步）、cue 命中任意一步、新增 neutral→A01；executor 去掉 2.5 秒冷却（仅按 turn_id 去重）；对话表达在实测位置可自动使能（示教与手动仍阻止）；表达遇模式包络越界时先回到当前模式 home（保留 yaw）再执行，并标 limited；OV2640 动作失败且带 context 时用灯头亮度脉冲兜底。
+
+验证：双板 sync_lamp_catalog.py --check 通过（sha256 97232dec…），lamp_protocol/lamp_pose_plan 交叉编译语法检查通过，OV2640 delivery 构建成功并归档到 artifacts/lamp/xiaozhi-delivery/4ae9d8b0-2aa4c0164ab2/。
+
+未验证：本机无主机 C++ 编译器，test_lamp_protocol.py 的新断言未实际执行；“每轮必带表现”只能靠指令约束，是否调用工具仍由宿主决定；真机需复测站起/坐下/工作、连续多轮是否都有表现、以及动作失败时的灯光兜底。
+
+## 2026-11-04 修正：上行 UDP 失败不再刷屏；不做固件侧自动动作
+
+现场反馈两个问题：助手说完话没有动作；运行中持续打印 `E EspUdp: Send failed: ret=-1, errno=12`。
+
+**“说完没动作”不放在固件里解决**：是否调用 `self.lamp.*` 完全由宿主决定。曾尝试过在 `HardwareLoop()` 里监视 `kDeviceStateSpeaking`、在宿主没发工具调用时自动补一次 A01，但被判定为错误的层次——固件不应猜测对话意图，也不应在宿主不知情的情况下驱动关节。该实现已完整删除，改由宿主侧的提示词约束“说话必带动作”。固件只保留以下与之相关的**事实性**改动，它们不产生任何自主动作：
+
+- `Context()` 允许每轮 1–3 步、cue 命中任意一步、新增 `neutral`→`A01`，并把 `expression` 策略写进能力表——这是给宿主的可用空间，不是自动行为。
+- 对话表达可在实测位置自动使能、越界时先回当前模式 home 再执行（均只在该轮宿主确实发了表达时发生）。
+- `DIALOGUE_SKIPPED` 不再是静默的：`turn_id` 重复时打印 `LampHW: Dialogue skipped: turn_id '...' already used`。若宿主整场复用同一个 `turn_id`，第二句起所有表达都会被丢掉，这条日志就是排查证据。
+
+**`errno=12` 是什么**：`EspUdp::Send()` 里 `send()` 返回 ENOMEM，即 lwIP/WiFi TX 队列或 lwIP 堆拒绝了这个数据报，通常出现在链路拥塞或 AP 已经掉线的场景。原实现每 60 ms 一帧失败就 `ESP_LOGE` 一次，永不恢复。现在 `MqttProtocol::SendAudio()`：
+
+- 连续失败计数：第 1 次与每 30 次各打一条 `ESP_LOGW`，不再刷屏；
+- 累计 60 次（约 4 秒完全发不出去）时打一条 `ESP_LOGE` 并 `SetError()` 结束本次会话，走正常重连，而不是一直静默；
+- 成功一次即清零并提示 `Audio uplink recovered after N failed sends`；`udp_` 为空时也清零。
+
+验证：`ninja` 单独重编 `mqtt_protocol.cc.obj` 通过。真机待测：上行恢复后 `E EspUdp` 是否停止刷屏；`turn_id` 是否被宿主复用（看有无 `Dialogue skipped`）。
+
+边界：OV3660 无调光驱动，动作失败时没有灯光兜底。
+
+## 2026-11-04 修正：WiFi/lwIP 缓冲改从 PSRAM 分配（治 `errno=12` 根因）
+
+`EspUdp: Send failed: ret=-1, errno=12` 的完整链条（逐层可查）：
+
+| 层  | 位置                                                                         | 行为                                                                 |
+| --- | ---------------------------------------------------------------------------- | -------------------------------------------------------------------- |
+| 1   | `managed_components/78__esp-ml307/src/esp/esp_udp.cc:85,91`                  | `send()` 返回 -1，`errno=12`                                         |
+| 2   | `components/lwip/lwip/src/api/err.c:50`                                      | `ERR_MEM` 映射为 `ENOMEM`                                            |
+| 3   | `components/esp_netif/lwip/netif/wlanif.c:114-115`                           | `case ESP_ERR_NO_MEM: ret = ERR_MEM` ← **WiFi 驱动分配 TX 缓冲失败** |
+| 4   | 同上 `low_level_output` → `esp_netif_transmit_wrap` → `esp_wifi_internal_tx` | 每帧都要把数据复制进 WiFi TX 缓冲                                    |
+
+即：上行音频帧在加密后**根本没离开网卡**，不是服务器不可达。带宽不是原因——上行约 16.7 帧/秒 × 60~140 字节 ≈ 2 KB/s，而现场三条错误间隔正好 60 ms，说明是一次约 200 ms 的发射停顿。
+
+原配置为了省内部 RAM 从 ESP32-C3 抄过来并进一步压缩（`sdkconfig.defaults:25-32`、`sdkconfig.defaults.esp32s3:13-15`）：`ESP_WIFI_STATIC_RX_BUFFER_NUM=3`、`DYNAMIC_RX_BUFFER_NUM=6`、`RX_BA_WIN=3`、`ESP_WIFI_IRAM_OPT=n`、`RX_IRAM_OPT=n`，且 `CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP` 未开启——8 MB PSRAM 对 WiFi/lwIP 完全不可用，TX 缓冲只能从内部堆挤。
+
+改动（`sdkconfig.defaults.esp32s3`，仅此一处）：
+
+```
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+```
+
+连带效果（Kconfig 强制，非手工设置）：`ESP_WIFI_DYNAMIC_TX_BUFFER` 依赖 `!(SPIRAM_TRY_ALLOCATE_WIFI_LWIP && !SPIRAM_IGNORE_NOTFOUND)`，因此 TX 缓冲自动切为静态型——`ESP_WIFI_STATIC_TX_BUFFER=y`、`TX_BUFFER_TYPE=0`、`STATIC_TX_BUFFER_NUM=16`，并启用 32 深的 `ESP_WIFI_CACHE_TX_BUFFER_NUM`。IDF 帮助文本明确写着「If PSRAM is enabled, Static should be selected to guarantee enough WiFi TX buffers」；若 16 个静态缓冲全忙，后续包进入 32 深缓存队列而不是直接返回 ENOMEM，这正是本次要的语义。
+
+构建验证：OV2640 delivery 全量重建成功（2175 个目标），`xiaozhi.bin` 0x2b9170（2,855,280 B，分区余 31%），归档 `artifacts/lamp/xiaozhi-delivery/8bba44bc-d5c22466b230/`，`app_sha256=d5c22466b230…`。生成的 `sdkconfig` 已确认带上述四项。
+
+真机待测（每 10 秒 `SystemInfo: free sram: N minimal sram: M`）：
+1. `free sram` 是否明显高于改动前（WiFi/lwIP 缓冲已移出内部 RAM）；
+2. 长时间对话是否不再出现 `E EspUdp: Send failed`；
+3. 唤醒词、ASR/opus 收发、相机抽帧仍正常（PSRAM 缓冲对时序敏感，必须实测）。
+
+未做：`ESP_WIFI_STATIC_RX_BUFFER_NUM=3` 与 `RX_BA_WIN=3` 仍然偏低（IDF 在 PSRAM 模式下的默认是 10/16 与 16），但它们是既有配置、非本次回归；若第 2 项仍有残留，下一步再抬这两个值。OV3660 板需单独构建验证，配置共用同一个 `sdkconfig.defaults.esp32s3`。
+
+回滚方式：删除该行并重新构建；`sdkconfig` 会在下次 reconfigure 时回到动态 TX 缓冲。
+
+## 2026-11-04 变更：对话动作随语义变化并在语音开始时执行
+
+现象：无论说什么，台灯都在开口前机械地点一次头，情绪动作没有区分度。
+
+根因（三层叠加，都在代码里可查）：
+- 能力表 `expression` 策略写的是「每轮至少 1 个表现；有 cue 用 cue，无 cue 用 A01」，
+  `run_sequence` 描述又写「允许 A01 兜底」。
+- `Context()` 把 cue 映射成**唯一**一个 skill，并且 `neutral` 固定落到 A01。
+- 执行器在工具调用时立即执行，动作总是发生在 TTS 之前。
+
+改动（OV3660 与 OV2640 同步，`lamp_edge_runtime.cc` 仅 OV2640 有）：
+- `Context()` 的 cue 改成「动作族」：`agreement`=A01/A16、`question`=B02/A03、
+  `denial`=B01/A14、`excitement`=A02/A01、`regret`=A03/B02、`emphasis`=A16/A01、
+  `neutral`=A01/B02、`attention`=A09/B02、`avoidance`=A11/A14、`surprise`=A14/A02。
+  删除 `neutral→A01` 兜底；同一轮重复同一 `skill_id` 直接拒绝（提示用 `repetitions`）；
+  `A04` 会回 sit home，按姿态变更处理并在对话里拒绝。
+- `lamp_bridge.cc` 的 `run_sequence` 描述写入 cue 表、变化要求、`target_id` 要求和
+  「本地等语音开始后执行」，并去掉「A01 兜底」。
+- `lamp_pose_plan.cc`：对话动作统一按 `kDialogueIntensity = 0.6` 播放（幅度上限也参与
+  安全搜索上限，受限时只会更小）；明确指令仍是 1.0。
+- `lamp_hardware_executor.cc`：带 `context` 的 `execute`/`execute_group` 只登记为
+  `accepted`（`dialogue_pending`），由 `HardwareLoop()` 在 `kDeviceStateSpeaking` 时提升
+  为真实任务；8 秒没有语音则取消。多步动作之间插入 0.9 秒间隔；`last_expression` /
+  `expression_repeat_count` 记录连续重复（仅日志，不拦截）；显式动作可抢占还没开始播放的
+  对话动作；`BUSY` 只拦第二个对话动作。
+- `scripts/tests/fixtures/lamp_hardware_platform.h` 增加可设置的设备状态，
+  `lamp_hardware_cli.cc` 覆盖「等待语音 / 语音开始后执行 / 无语音取消 / 显式抢占」四种路径；
+  `test_lamp_protocol.py` 覆盖新 cue 族、`neutral` 不再固定 A01、重复 skill 与 A04 拒绝、
+  `A09/A11/A14` 的目标要求。
+- 新增 [`lamp_dialogue_prompt.md`](./lamp_dialogue_prompt.md)，给出可直接粘贴到小智后台的
+  角色提示词（每轮一个轻微动作、必须换动作、`turn_id` 唯一、不重试 BUSY）。
+
+验证：`sync_lamp_catalog.py --check` 双板通过；OV2640 delivery `idf.py build` 成功
+（`xiaozhi.bin` 0x2b9f70 / 2,858,864 B，无 warning），归档
+`artifacts/lamp/xiaozhi-delivery/d0a8935e-8a8f82013593/`；
+`lamp_protocol.cc`、`lamp_pose_plan.cc`、`lamp_hardware_executor.cc`、`lamp_bridge.cc`
+（两板）交叉编译语法检查通过。
+
+未验证：本机无主机 C++ 编译器，`test_lamp_protocol.py` / `lamp_hardware_cli.cc` 未实际运行；
+语音起点与 TTS 的实际同步、0.6 幅度是否够「轻微」、0.9 秒间隔是否合适、以及新 cue 族是否
+真的让模型换动作，都必须在真机复测。OV3660 未重新构建。
+

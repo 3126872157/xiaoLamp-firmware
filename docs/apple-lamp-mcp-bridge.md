@@ -25,21 +25,27 @@ MCP（官方服务与 ESP 的 JSON-RPC）和 `lamp-action/2`（设备与网页�
 用户提供的 [官方 MCP 接入点说明](https://my.feishu.cn/wiki/HiPEwZ37XiitnwktX13cEM5KnSb)
 介绍的是云端本地服务接入点；本实现使用固件已有的设备端 MCP，无需填写该接入点 token。
 
-| 工具 | 参数 | 行为 |
-| --- | --- | --- |
-| `self.lamp.list_primitives` | cursor（0–12，默认0）、skill_id（可选） | 每页一个原语，next_cursor=-1结束；可直接查 B02 等选项，available 表示执行器可达 |
-| `self.lamp.run_sequence` | sequence_json | 验证完整语义组后入队，返回 bridge_request_id；16步／60秒，整组预检在网页执行 |
-| `self.lamp.get_state` | bridge_request_id 或 task_id，均可省略 | 无参数读带 available 的缓存状态；请求ID读凭据；任务ID异步提交新的 get_task 查询 |
-| `self.lamp.stop` | task_id（可选） | 高优先级 cancel，全局停止清理尚未发送的运动；不卸力 |
-| `self.lamp.execute_action` | action_json | 单个 execute 业务外壳；支持需标定的 A10 holding，不塞进有限组 |
-| `self.lamp.end_lighting` | 无 | 提交 end_lighting；仅当 `get_state.light_supported` 为 true 时可用，无驱动时返回 UNAVAILABLE |
-| `self.lamp.configure_bridge` | url、token | 仅用户／操作员工具，NVS保存配置；不注册为模型自行选用的配置工具 |
+| 工具                         | 参数                                    | 行为                                                                                                                                                                                                                                                                               |
+| ---------------------------- | --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `self.lamp.list_primitives`  | cursor（0–13，默认0）、skill_id（可选） | cursor=0 是能力摘要页：一条 step 可用的所有动作与允许值（含 set_mode 的 mode=[sit,stand,work]），另有 postures／completion／enable／expression 四块策略，primitives 为空；cursor=1–13 每页一个原语，next_cursor=-1 结束；skill_id 直接查单个原语及其选项；available 表示执行器可达 |
+| `self.lamp.run_sequence`     | sequence_json                           | 验证完整语义组后入队；16步／60秒。姿态用 set_mode，单个表情用 execute_action，多步组合才用这里                                                                                                                                                                                     |
+| `self.lamp.set_mode`         | mode（sit/stand/work，小写）            | 切换标准身体姿态：sit 最低略仰、stand 最高近水平、work 降低俯视。保留当前 Yaw，不需要目标标定，未使能时先在实测位置使能；手动或示教中拒绝。不是原语，A03/A04/A13 不能替代                                                                                                          |
+| `self.lamp.restore_home`     | 无                                      | 回到当前模式标准姿态并保留 Yaw；用于手掰后越出模式包络或 `Current pose outside mode` 拒绝后的恢复；不换模式、不上力                                                                                                                                                                |
+| `self.lamp.get_state`        | bridge_request_id 或 task_id，均可省略  | 无参数读缓存状态；请求ID读凭据；任务ID查询该任务。completed 或 limited 才表示硬件确认到位                                                                                                                                                                                          |
+| `self.lamp.stop`             | task_id（可选）                         | 高优先级 cancel，全局停止清理尚未发送的运动；不卸力                                                                                                                                                                                                                                |
+| `self.lamp.execute_action`   | action_json                             | 单个 execute 业务外壳；skill_id 只能取目录里真实存在的 13 个，需目标的原语必须带 target_id；A10 holding 不塞进有限组                                                                                                                                                               |
+| `self.lamp.end_lighting`     | 无                                      | 提交 end_lighting；仅当 `get_state.light_supported` 为 true 时可用，无驱动时返回 UNAVAILABLE                                                                                                                                                                                       |
+| `self.lamp.configure_bridge` | url、token                              | 仅用户／操作员工具，NVS保存配置；不注册为模型自行选用的配置工具                                                                                                                                                                                                                    |
 
 核心工具依赖 `LampActionExecutor` 的 Submit / Inspect / State / NewRequestId / Ready，
 HTTP 实现在 `LampBridgeExecutor`。后续可以实现本地执行器并替换实例，不改模型动作 ID、
 语义参数或常规工具注册。桥地址配置是网页适配器独立能力，不放进本地运动接口。
 
 目录来自 Web 生成的 `research/lamp_action_catalog.v2.json`，导入了13个开放原语。
+目录页按 cursor 分片：`cursor=0` 是能力摘要（actions 及其枚举，含 set_mode 的 mode），
+`cursor=1–13` 是单个原语；每页仍控制在900字节以内。actions/controls 只在摘要页下发，
+所以原语页不带它们；controls 不重复下发，因为 set_torque／rest／record_calibration
+已有各自的专用工具。
 不接受机械 params、axis、delta_rad、XYZ、未开放选项、禁用原语、旧协议或非法对话 context。
 模式权限、标定、几何、总时长、预检、默认参数冻结、对话冷却与执行由网页应用负责。
 同 request_id 不重复 POST；同ID不同命令拒绝。模拟暂停不被报告为到位。
@@ -83,9 +89,15 @@ sequence_json 可携带 context：
 }
 ```
 
-按 `lamp_dialogue_mcp_instructions.md` 配置官方角色：赞同A01、询问B02、否定B01、兴奋A02、
-遗憾A03、强调A16；每轮最多一个，通常省略options，自动表达返回参考体态。
-BUSY、DIALOGUE_COOLDOWN、DIALOGUE_ALREADY_EXPRESSED 是跳过，不能换ID循环重试。
+按 [`lamp_dialogue_prompt.md`](./lamp_dialogue_prompt.md) 配置官方角色。每个 cue 现在是一组
+可选动作而不是固定一个，这样模型不必每轮都点头：
+`agreement`=A01/A16、`question`=B02/A03、`denial`=B01/A14、`excitement`=A02/A01、
+`regret`=A03/B02、`emphasis`=A16/A01、`neutral`=A01/B02、`attention`=A09/B02、
+`avoidance`=A11/A14、`surprise`=A14/A02。
+每轮最多 1–3 步，同一轮不能重复同一 `skill_id`（多次点头用 `repetitions`），
+`A09`/`A11`/`A14` 必须带 `target_id` 且目标已标定。`A04` 会回到 sit home，是姿态变更，
+不是表情，对话里直接拒绝。
+BUSY、DIALOGUE_SKIPPED 是跳过，不能换ID循环重试。
 明确用户动作请求不附加 dialogue context。
 
 本版透传并校验提供的 context，网页执行轮次去重和2.5秒冷却；没有官方后端真实 assistant
@@ -176,7 +188,8 @@ MCP 标定要求卸力且 idle，记录完整回读姿态，浏览器 localStora
 
 工具描述增加更热情的自主表达、点一次／点两下均一次 A01 调用（默认两次）、
 明确3–5次才使用 repetitions；仍一轮最多一次、冷却、busy跳过、卸力禁动。
-云端角色设定可采用根项目 research/lamp_dialogue_mcp_instructions.md，未自动修改云端设定。
+云端角色设定可采用 [`lamp_dialogue_prompt.md`](./lamp_dialogue_prompt.md) 的可粘贴片段，未自动
+修改云端设定。固件不做自动补动作，也不会猜对话意图。
 
 验证：11项生产协议测试通过，Web 123项与HTTP中继6项通过；C++→HTTP→真实浏览器集成
 覆盖手掰UI、持久化标定、卸力拦截、使能不跳、坐下才卸力；板型编译通过，app 0x26ffd0，
